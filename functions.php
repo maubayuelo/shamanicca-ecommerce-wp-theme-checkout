@@ -1037,3 +1037,117 @@ add_action( 'template_redirect', function () {
         exit;
     }
 }, 1 );
+
+
+// ============================================================
+// 16. GA4 — consent-gated gtag.js + purchase event
+//
+//     The React storefront owns the consent banner and mirrors the
+//     decision into the shamanicca_consent cookie on .shamanicca.com.
+//     Without an exact 'v1:granted' nothing is output at all: no gtag,
+//     no dataLayer, no Consent Mode defaults. The 'v1' prefix must match
+//     CONSENT_VERSION in the storefront's cookieConsent.tsx.
+//
+//     purchase is the only GA4 event fired from this theme.
+// ============================================================
+
+const SHAMANICCA_GA4_ID = 'G-JN0HH00GNM';
+
+function shamanicca_analytics_granted() {
+    // Exact match on purpose: a substring check would accept stale versions.
+    return ( $_COOKIE['shamanicca_consent'] ?? '' ) === 'v1:granted';
+}
+
+add_action( 'wp_head', function () {
+    if ( ! shamanicca_analytics_granted() ) {
+        return;
+    }
+
+    // GA4's automatic form events send this page's full URL, order key included.
+    if ( function_exists( 'is_wc_endpoint_url' ) && is_wc_endpoint_url( 'order-pay' ) ) {
+        return;
+    }
+    ?>
+    <script async src="<?php echo esc_url( 'https://www.googletagmanager.com/gtag/js?id=' . SHAMANICCA_GA4_ID ); ?>"></script>
+    <script>
+    window.dataLayer = window.dataLayer || [];
+    function gtag(){ dataLayer.push(arguments); }
+    (function () {
+        // Checkout URLs can carry secrets (order key, Stripe client secrets, also
+        // in the fragment). Allowlist, so parameters added later never reach GA4.
+        var allowed = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'gclid', 'fbclid', 'msclkid'];
+
+        function clean(href) {
+            var url  = new URL(href);
+            var kept = new URLSearchParams();
+            url.searchParams.forEach(function (value, name) {
+                if (allowed.indexOf(name) !== -1) kept.append(name, value);
+            });
+            url.search = kept.toString();
+            url.hash   = '';
+            return url.href;
+        }
+
+        var page = { page_location: clean(window.location.href) };
+        if (document.referrer) page.page_referrer = clean(document.referrer);
+
+        // Must be 'set' before 'js': this tag sends its page_view on 'js' and
+        // ignores a page_location passed to 'config'.
+        gtag('set', page);
+    })();
+    gtag('js', new Date());
+    gtag('config', <?php echo wp_json_encode( SHAMANICCA_GA4_ID ); ?>);
+    </script>
+    <?php
+} );
+
+add_action( 'woocommerce_thankyou', function ( $order_id ) {
+    if ( ! shamanicca_analytics_granted() ) {
+        return;
+    }
+
+    $order = $order_id ? wc_get_order( $order_id ) : null;
+    if ( ! $order ) {
+        return;
+    }
+
+    // WooCommerce also runs this hook for declined payments. Skip them without
+    // setting the flag, so a successful retry of the same order is still sent.
+    if ( $order->has_status( 'failed' ) ) {
+        return;
+    }
+
+    // This hook runs on every load of the order-received URL; send only once.
+    if ( $order->get_meta( '_ga4_purchase_sent' ) ) {
+        return;
+    }
+
+    $items = array();
+    foreach ( $order->get_items() as $item ) {
+        $items[] = array(
+            // Parent product ID (databaseId), as a string like the storefront's events.
+            'item_id'   => (string) $item->get_product_id(),
+            'item_name' => $item->get_name(),
+            // Unit price after discounts, before tax.
+            'price'     => (float) $order->get_item_total( $item ),
+            'quantity'  => (int) $item->get_quantity(),
+        );
+    }
+
+    $payload = array(
+        'transaction_id' => (string) $order->get_id(),
+        'value'          => (float) $order->get_total(),
+        'currency'       => 'USD',
+        'shipping'       => (float) $order->get_shipping_total(),
+        'tax'            => (float) $order->get_total_tax(),
+        'items'          => $items,
+    );
+    ?>
+    <script>
+    gtag('event', 'purchase', <?php echo wp_json_encode( $payload, JSON_HEX_TAG | JSON_HEX_AMP ); ?>);
+    </script>
+    <?php
+
+    $order->update_meta_data( '_ga4_purchase_sent', '1' );
+    $order->save();
+}, 20 );
